@@ -1,0 +1,5 @@
+# local bundle materialization / auth keys must never be committed
+authkey
+*.authkey
+bundle-dist/
+.cache/

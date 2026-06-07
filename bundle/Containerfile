@@ -1,0 +1,34 @@
+# fleet-join bundle: static tailscale binaries + bootstrap script.
+#
+# This image is NOT a workload base image. It is a ~60MB carrier whose
+# contents get materialized into a directory and mounted into any workload
+# container:
+#
+#   podman/docker (bare host):  see launchers/podman-run.sh
+#   k8s:                        initContainer copies /fleet -> emptyDir,
+#                               see launchers/k8s.yaml
+#
+# Build:  podman build -f Containerfile -t fleet-join:latest .
+# Push:   podman tag fleet-join:latest ghcr.io/<you>/fleet-join:latest && podman push ...
+
+ARG TS_VERSION=1.98.4
+
+FROM docker.io/library/alpine:3.21 AS fetch
+ARG TS_VERSION
+ARG TARGETARCH
+RUN set -eux; \
+    arch="${TARGETARCH:-amd64}"; \
+    wget -q -O /tmp/ts.tgz "https://pkgs.tailscale.com/stable/tailscale_${TS_VERSION}_${arch}.tgz"; \
+    mkdir -p /fleet/bin; \
+    tar -C /tmp -xzf /tmp/ts.tgz; \
+    cp /tmp/tailscale_*/tailscale /tmp/tailscale_*/tailscaled /fleet/bin/; \
+    chmod 755 /fleet/bin/*
+
+COPY bootstrap.sh /fleet/bootstrap.sh
+RUN chmod 755 /fleet/bootstrap.sh
+
+FROM docker.io/library/busybox:stable
+COPY --from=fetch /fleet /fleet
+# Default command materializes the bundle into a mounted output directory
+# (initContainer / extraction usage). FLEET_OUT defaults to /out.
+CMD ["sh", "-c", "out=\"${FLEET_OUT:-/out}\"; cp -a /fleet/. \"$out\"/ && echo \"fleet-join bundle copied to $out\""]

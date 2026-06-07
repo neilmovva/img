@@ -1,0 +1,75 @@
+# fleet-join on Kubernetes — DESIGNED, NOT YET TESTED ON A REAL CLUSTER.
+#
+# Pattern: an initContainer materializes the fleet-join bundle (static
+# tailscale binaries + bootstrap.sh) into an emptyDir; the workload container
+# runs ANY image with its command wrapped by /fleet/bootstrap.sh. tailscaled
+# runs in userspace mode inside the workload container, so SSH sessions land
+# in the workload's filesystem/env (a tailscale sidecar would NOT give you
+# that — sessions would land in the sidecar's mount namespace).
+#
+# Requirements:
+#  - PodSecurity "baseline" or laxer (container must run as uid 0 inside;
+#    "restricted" PSS forbids that and Tailscale SSH cannot serve without it).
+#  - No NET_ADMIN, no privileged, no hostNetwork, no Service/Ingress needed.
+#  - Outbound 443 egress.
+#  - A Secret with the auth key (ephemeral+reusable+tagged recommended):
+#      kubectl create secret generic fleet-join-authkey \
+#        --from-literal=TS_AUTHKEY=tskey-auth-...
+#
+# Preemption (low-priority workloads): pod killed -> ephemeral node leaves the
+# tailnet (preStop logout makes it immediate; ephemeral GC catches SIGKILL).
+# Pod rescheduled -> rejoins under the SAME stable name (TS_HOSTNAME), so the
+# ssh target survives preemption.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-trainbox
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # stable TS_HOSTNAME: never two pods racing for one name
+  selector:
+    matchLabels: { app: fleet-trainbox }
+  template:
+    metadata:
+      labels: { app: fleet-trainbox }
+    spec:
+      # priorityClassName: low-priority          # <- your cluster's class
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: fleet-join
+          image: ghcr.io/neilmovva/img:latest
+          env:
+            - { name: FLEET_OUT, value: /fleet-out }
+          volumeMounts:
+            - { name: fleet, mountPath: /fleet-out }
+      containers:
+        - name: workload
+          image: docker.io/rocm/pytorch:latest    # <- ANY image (needs bash)
+          command: ["/fleet/bootstrap.sh"]
+          args: ["sleep", "infinity"]             # <- or your training command
+          env:
+            - { name: TS_HOSTNAME, value: k8s-trainbox }   # stable ssh target
+            - { name: TS_HOSTNAME_PREFIX, value: k8s }     # used if TS_HOSTNAME unset
+          envFrom:
+            - secretRef: { name: fleet-join-authkey }
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/fleet/bin/tailscale", "--socket=/tmp/tailscaled.sock", "logout"]
+          securityContext:
+            runAsUser: 0                          # in-container root; rootless at runtime is fine
+          resources:
+            limits:
+              amd.com/gpu: "8"                    # or nvidia.com/gpu — drop if CPU-only
+          volumeMounts:
+            - { name: fleet,   mountPath: /fleet, readOnly: true }
+            - { name: scratch, mountPath: /scratch }
+            - { name: shm,     mountPath: /dev/shm }
+      volumes:
+        - name: fleet
+          emptyDir: {}
+        - name: scratch
+          emptyDir: {}        # or a local-path / NVMe PVC for real scratch
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 16Gi }
